@@ -18,14 +18,32 @@ const {
 
 app.use(express.json());
 
-mongoose.connect(process.env.MONGO_URI)
-  .then(() => {
-    console.log('MongoDB connected');
-  })
-  .catch((error) => {
+let databasePromise;
+
+function connectDatabase() {
+  if (!databasePromise) {
+    databasePromise = mongoose.connect(process.env.MONGO_URI)
+      .then(() => {
+        console.log('MongoDB connected');
+      })
+      .catch((error) => {
+        databasePromise = null;
+        throw error;
+      });
+  }
+  return databasePromise;
+}
+
+app.use(async (req, res, next) => {
+  try {
+    await connectDatabase();
+    next();
+  } catch (error) {
     console.log('MongoDB connection failed');
     console.log(error.message);
-  });
+    res.status(500).json({ message: 'Database connection failed.' });
+  }
+});
 
 app.get('/api/health', (req, res) => {
   res.send('Server is running');
