@@ -44,9 +44,21 @@ function getRoute() {
 function go(path) {
   window.location.hash = path;
 }
+const eventImages = {
+  WS1: 'https://images.unsplash.com/photo-1498050108023-c5249f4df085?auto=format&fit=crop&w=800&q=80',
+  CP1: 'https://images.unsplash.com/photo-1515879218367-8466d910aaa4?auto=format&fit=crop&w=800&q=80',
+  WS2: 'https://images.unsplash.com/photo-1677442136019-21780ecad995?auto=format&fit=crop&w=800&q=80',
+  CP2: 'https://images.unsplash.com/photo-1485827404703-89b55fcc595e?auto=format&fit=crop&w=800&q=80',
+  WS3: 'https://images.unsplash.com/photo-1551288049-bebda4e38f71?auto=format&fit=crop&w=800&q=80',
+  CP3: 'https://images.unsplash.com/photo-1504384308090-c894fdcc538d?auto=format&fit=crop&w=800&q=80',
+  WS4: 'https://images.unsplash.com/photo-1550751827-4bd374c3f58b?auto=format&fit=crop&w=800&q=80',
+};
+
 function EventCard({ event }) {
+  const image = eventImages[event.code] || 'https://images.unsplash.com/photo-1519389950473-47ba0277781c?auto=format&fit=crop&w=800&q=80';
   return (
     <article className="card">
+      <img className="card-image" src={image} alt={event.title} />
       <p className="code">{event.code}</p>
       <h3>{event.title}</h3>
       <p>Format: {event.format}</p>
@@ -91,17 +103,18 @@ function HomeView({ festival, events }) {
   return (
     <section>
       <h1>Home</h1>
-      <h2>{festival.title}</h2>
-      <p>Festival dates: {dates.join(', ')}</p>
-      <p>Profile ID: P23</p>
-      <p>Current festival time: {formatDateTime(festival.clock)}</p>
-      <p>Total published events: {events.length}</p>
-
-      <div className="actions">
-        <button onClick={() => go('/events')}>Browse Events</button>
-        <button onClick={() => go('/register')}>Register</button>
-        <button onClick={() => go('/sign-in')}>Sign In</button>
-      </div>
+    <div className="hero">
+  <h2>{festival.title}</h2>
+  <p>Festival dates: {dates.join(', ')}</p>
+  <p>Profile ID: P23</p>
+  <p>Current festival time: {formatDateTime(festival.clock)}</p>
+  <p>Total published events: {events.length}</p>
+  <div className="actions">
+    <button onClick={() => go('/events')}>Browse Events</button>
+    <button onClick={() => go('/register')}>Register</button>
+    <button onClick={() => go('/sign-in')}>Sign In</button>
+  </div>
+</div>
 
       <h2>Next registration deadlines</h2>
       {nextDeadlines.length === 0 ? (
