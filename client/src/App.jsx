@@ -953,6 +953,10 @@ export default function App() {
   <HomeView festival={festival} events={events} />
 )}
       </main>
+      <footer className="footer">
+  <p>University Technology Festival</p>
+  <p>Profile ID: P23</p>
+</footer>
     </div>
   );
 }
