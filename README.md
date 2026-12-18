@@ -31,13 +31,13 @@ https://university-tech-festival.vercel.app
 
 ## Test Accounts
 
-| Role | Username / Email | Password |
-| --- | --- | --- |
-| Admin | ENTER_EMAIL | ENTER_PASSWORD |
-| Organizer 1 | ENTER_EMAIL | ENTER_PASSWORD |
-| Organizer 2 | ENTER_EMAIL | ENTER_PASSWORD |
-| Judge | ENTER_EMAIL | ENTER_PASSWORD |
-| Participant | ENTER_EMAIL | ENTER_PASSWORD |
+| Role |      Username / Email |                         Password |
+
+| Admin        |admin@festival.test|                     admin1234 |
+| Organizer 1  |Organizer1@festival.test |           organizer1234 |
+| Organizer 2  | Organizer2@festival.test |          organizer1234 |
+| Judge        | judge@festival.test |                   judge1234 |
+| Participant  |participant@festival.test          participant1234 |
 
 ## Development
 
