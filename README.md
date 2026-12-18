@@ -22,9 +22,22 @@ festival clock (Pakistan time).
 - Organizers can inspect ordered claims, rosters and blocking members for
   their own events only.
 
-All activity timestamps use the stored festival clock. Credentials and
-database connection strings are supplied through environment variables and
-are never committed.
+All activity timestamps use the stored festival clock. Database connection
+strings are supplied through environment variables and are never committed.
+
+## Live application
+
+https://university-tech-festival.vercel.app
+
+## Test Accounts
+
+| Role | Username / Email | Password |
+| --- | --- | --- |
+| Admin | ENTER_EMAIL | ENTER_PASSWORD |
+| Organizer 1 | ENTER_EMAIL | ENTER_PASSWORD |
+| Organizer 2 | ENTER_EMAIL | ENTER_PASSWORD |
+| Judge | ENTER_EMAIL | ENTER_PASSWORD |
+| Participant | ENTER_EMAIL | ENTER_PASSWORD |
 
 ## Development
 
