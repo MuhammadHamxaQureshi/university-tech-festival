@@ -36,7 +36,9 @@ https://university-tech-festival.vercel.app
 | Admin        |admin@festival.test|                     admin1234 |
 | Organizer 1  |Organizer1@festival.test |           organizer1234 |
 | Organizer 2  | Organizer2@festival.test |          organizer1234 |
-| Judge        | judge@festival.test |                   judge1234 |
+| judge        | judge@festival.test |                   judge1234 |
+| judge2       |judge2@festival.test|                     judge1234|
+| judge3       |judge3@festival.test |                   judge1234 |
 | Participant  |participant@festival.test          participant1234 |
 
 ## Development
