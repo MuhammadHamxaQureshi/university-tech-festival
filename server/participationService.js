@@ -12,6 +12,8 @@ const Event = require('./models/Event');
 const User = require('./models/User');
 const { Team, Invitation, Entry, Notice, Counter } = require('./models/Participation');
 const { eventState } = require('./utils');
+const { Payment, Audit } = require('./models/Final');
+const finalLogic = require('./finalLogic');
 const {
   ALLOWANCE_LIMIT,
   sortQueue,
@@ -63,9 +65,93 @@ function snapshot(user) {
 
 function isOpen(event, festival) {
   return Boolean(
-    event && event.published && festival &&
+    event && event.published && !event.cancelled && festival &&
     festival.clock >= event.opensAt && festival.clock < event.closesAt
   );
+}
+
+async function audit({ festival, event, action, actor, before, after }) {
+  return Audit.create({
+    event: event ? event._id : null,
+    eventCode: event ? event.code : '',
+    action,
+    actor: actor ? actor.name + ' (' + actor.email + ')' : 'System',
+    actorRole: actor ? actor.role : 'system',
+    festivalTime: festival.clock,
+    before: before ?? null,
+    after: after ?? null,
+    seq: await nextSeq(),
+  });
+}
+
+// One invoice per confirmed entry, including entries confirmed before the
+// program was released. The original confirmation time fixes the charge.
+function ensureInvoice(entry, event) {
+  if (!entry.invoice) entry.invoice = {};
+  if (entry.invoice.charge === null || entry.invoice.charge === undefined) {
+    if (!entry.confirmedAt) return entry.invoice;
+    const amounts = finalLogic.invoiceAmounts(
+      event.fee, event.opensAt, event.closesAt, entry.confirmedAt
+    );
+    entry.invoice.originalFee = amounts.originalFee;
+    entry.invoice.discount = amounts.discount;
+    entry.invoice.charge = amounts.charge;
+    if (entry.invoice.verifiedAmount === undefined) entry.invoice.verifiedAmount = 0;
+    if (entry.invoice.refundEntitlement === undefined) entry.invoice.refundEntitlement = 0;
+    if (entry.invoice.refundedAmount === undefined) entry.invoice.refundedAmount = 0;
+  }
+  return entry.invoice;
+}
+
+function invoiceSummary(entry, event) {
+  const invoice = ensureInvoice(entry, event || { fee: 0, opensAt: entry.submittedAt, closesAt: entry.submittedAt });
+  const charge = invoice.charge;
+  const verified = invoice.verifiedAmount || 0;
+  const balance = charge === null || charge === undefined || invoice.balanceVoided
+    ? 0 : Math.max(0, charge - verified);
+  return {
+    originalFee: invoice.originalFee,
+    discount: invoice.discount,
+    charge,
+    verifiedAmount: verified,
+    balance,
+    settled: charge !== null && charge !== undefined && !invoice.balanceVoided && balance === 0,
+    balanceVoided: Boolean(invoice.balanceVoided),
+    refundEntitlement: invoice.refundEntitlement || 0,
+    refundedAmount: invoice.refundedAmount || 0,
+    refundStillDue: Math.max(0, (invoice.refundEntitlement || 0) - (invoice.refundedAmount || 0)),
+    refundKind: invoice.refundKind || '',
+  };
+}
+
+function scheduleOf(event) {
+  if (!event || !event.festivalDay || event.startMin === null || event.startMin === undefined) return null;
+  return { day: event.festivalDay, startMin: event.startMin, endMin: event.endMin, venueCode: event.venueCode };
+}
+
+// A confirmed participant cannot be booked for overlapping sessions.
+// Returns the conflicting scheduled events for these members.
+async function memberScheduleConflicts(event, memberIds) {
+  const schedule = scheduleOf(event);
+  if (!schedule || !memberIds.length) return [];
+  const others = await Event.find({
+    _id: { $ne: event._id },
+    published: true,
+    cancelled: { $ne: true },
+    festivalDay: schedule.day,
+  });
+  const overlapping = others.filter((other) =>
+    finalLogic.sessionsOverlap(schedule, scheduleOf(other) || { day: -1, startMin: 0, endMin: 0 })
+  );
+  if (!overlapping.length) return [];
+  const conflicts = [];
+  for (const other of overlapping) {
+    const entries = await Entry.find({
+      event: other._id, status: 'confirmed', memberIds: { $in: memberIds },
+    });
+    for (const entry of entries) conflicts.push({ event: other, entry });
+  }
+  return conflicts;
 }
 
 async function requireFestivalEvent(code) {
@@ -161,6 +247,7 @@ async function settle(festival) {
   for (;;) {
     const openEvents = await Event.find({
       published: true,
+      cancelled: { $ne: true },
       opensAt: { $lte: festival.clock },
       closesAt: { $gt: festival.clock },
     });
@@ -175,7 +262,14 @@ async function settle(festival) {
       });
       if (occupancy >= event.capacity) continue;
       const waiting = await Entry.find({ event: event._id, status: 'waiting' });
-      const entry = choosePromotableWaiting(waiting, counts);
+      let entry = null;
+      for (const claim of sortQueue(waiting)) {
+        if (blockingMembers(claim, counts).length) continue;
+        const conflicts = await memberScheduleConflicts(event, claim.memberIds);
+        if (conflicts.length) continue;
+        entry = claim;
+        break;
+      }
       if (entry) candidates.push({ event, entry, fee: event.fee, code: event.code });
     }
     if (!candidates.length) break;
@@ -183,8 +277,14 @@ async function settle(festival) {
     const { event, entry } = sortSettlementCandidates(candidates)[0];
     entry.status = 'confirmed';
     entry.confirmedAt = festival.clock;
+    ensureInvoice(entry, event);
     await entry.save();
     promoted += 1;
+    await audit({
+      festival, event, action: 'waiting-promotion', actor: null,
+      before: { entryId: String(entry._id), status: 'waiting' },
+      after: { entryId: String(entry._id), status: 'confirmed' },
+    });
     await notifyRoster(
       entry,
       festival,
@@ -285,6 +385,7 @@ function serializeEntry(entry, extra = {}) {
         }
       : null,
     expiredAt: entry.expiredAt,
+    invoice: entry.confirmedAt ? invoiceSummary(entry, event) : null,
     queuePosition: extra.queuePosition ?? null,
     blockingMembers: extra.blockingMembers
       ? serializeRoster(extra.blockingMembers)
@@ -471,9 +572,14 @@ async function decideEntry({ festival, event, rosterUsers, captainUser, team }) 
   const roster = rosterUsers.map(snapshot);
   const blocked = blockingMembers({ roster }, counts);
 
+  const conflicts = await memberScheduleConflicts(
+    event, rosterUsers.map((user) => user._id)
+  );
   let status;
   if (occupancy < event.capacity) {
-    status = blocked.length ? 'declined' : 'confirmed';
+    // A schedule conflict involving even one member prevents
+    // confirmation; the claim waits instead. Allowance block declines.
+    status = blocked.length ? 'declined' : conflicts.length ? 'waiting' : 'confirmed';
   } else {
     status = 'waiting';
   }
@@ -494,6 +600,10 @@ async function decideEntry({ festival, event, rosterUsers, captainUser, team }) 
     seq: await nextSeq(),
     confirmedAt: status === 'confirmed' ? festival.clock : null,
   });
+  if (status === 'confirmed') {
+    ensureInvoice(entry, event);
+    await entry.save();
+  }
 
   if (team && status !== 'declined') {
     team.locked = true;
@@ -612,6 +722,23 @@ async function withdrawEntry({ festival, user, entryId, reason }) {
   }
 
   const wasConfirmed = entry.status === 'confirmed';
+  let refundNote = '';
+  if (wasConfirmed) {
+    ensureInvoice(entry, event);
+    const kind = isOwner ? 'organizer' : 'voluntary';
+    entry.invoice.refundKind = kind;
+    entry.invoice.refundEntitlement = finalLogic.refundEntitlement(
+      entry.invoice.verifiedAmount || 0, kind
+    );
+    entry.invoice.balanceVoided = true;
+    await Payment.updateMany(
+      { entry: entry._id, status: 'pending' },
+      { $set: { status: 'void' } }
+    );
+    if (entry.invoice.refundEntitlement > 0) {
+      refundNote = ' Refund entitlement: PKR ' + entry.invoice.refundEntitlement + '.';
+    }
+  }
   entry.status = 'withdrawn';
   entry.withdrawnAt = festival.clock;
   entry.withdrawalReason = clean(reason);
@@ -632,9 +759,18 @@ async function withdrawEntry({ festival, user, entryId, reason }) {
     'withdrawal',
     event.code + ' ' + event.title + ': ' + entryLabel(entry) +
       ' was withdrawn' +
-      (entry.withdrawalReason ? '. Reason: ' + entry.withdrawalReason : '.')
+      (entry.withdrawalReason ? '. Reason: ' + entry.withdrawalReason : '.') +
+      refundNote
   );
 
+  await audit({
+    festival, event, action: 'withdrawal', actor: user,
+    before: { entryId: String(entry._id), status: wasConfirmed ? 'confirmed' : 'waiting' },
+    after: {
+      entryId: String(entry._id), status: 'withdrawn',
+      refundEntitlement: entry.invoice ? entry.invoice.refundEntitlement : 0,
+    },
+  });
   if (wasConfirmed) {
     await settle(festival);
   } else {
@@ -1042,6 +1178,17 @@ async function organizerClaims({ festival, user, code }) {
 module.exports = {
   withLock,
   fail,
+  clean,
+  nextSeq,
+  notify,
+  notifyRoster,
+  entryLabel,
+  audit,
+  ensureInvoice,
+  invoiceSummary,
+  scheduleOf,
+  memberScheduleConflicts,
+  requireFestivalEvent,
   isOpen,
   settle,
   processClosings,

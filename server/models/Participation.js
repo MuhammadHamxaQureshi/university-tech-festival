@@ -69,6 +69,17 @@ const entrySchema = new mongoose.Schema({
     role: { type: String, default: '' },
   },
   expiredAt: { type: Date, default: null },
+  // Final task: one invoice per confirmed entry.
+  invoice: {
+    originalFee: { type: Number, default: null },
+    discount: { type: Number, default: null },
+    charge: { type: Number, default: null },
+    verifiedAmount: { type: Number, default: 0 },
+    balanceVoided: { type: Boolean, default: false },
+    refundEntitlement: { type: Number, default: 0 },
+    refundedAmount: { type: Number, default: 0 },
+    refundKind: { type: String, default: '' },
+  },
 });
 
 const noticeSchema = new mongoose.Schema({

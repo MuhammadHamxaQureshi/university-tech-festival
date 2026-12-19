@@ -16,6 +16,8 @@ const {
   overlapIsAllowed,
 } = require('./utils');
 const participation = require('./participationService');
+const finalTask = require('./finalService');
+const { Operation } = require('./models/Final');
 
 app.use(express.json());
 
@@ -236,10 +238,17 @@ function serializeEvent(event, festival, stats) {
     published: event.published,
     organizerName: event.owner && event.owner.name ? event.owner.name : '',
     ownerId: event.owner && event.owner._id ? event.owner._id : event.owner,
-    state: event.published && festival ? eventState(event, festival.clock) : 'Draft',
+    state: event.cancelled ? 'Cancelled' : event.published && festival ? eventState(event, festival.clock) : 'Draft',
     occupancy: stats ? stats.occupancy : 0,
     vacancies: stats ? stats.vacancies : event.capacity,
     queueSize: stats ? stats.queueSize : 0,
+    scheduled: Boolean(finalTask.serializeSchedule(event)),
+    schedule: finalTask.serializeSchedule(event),
+    attendanceState: event.attendanceState || 'not-open',
+    cancelled: Boolean(event.cancelled),
+    cancelledAt: event.cancelledAt || null,
+    cancellationReason: event.cancellationReason || '',
+    stateOverride: event.cancelled ? 'Cancelled' : undefined,
     myStatus: stats ? stats.myStatus : null,
     myEntryId: stats ? stats.myEntryId : null,
     myQueuePosition: stats ? stats.myQueuePosition : null,
@@ -352,6 +361,9 @@ app.put('/api/organizer/events/:code', requireAuth, requireRole('organizer'), as
   if (String(event.owner) !== String(req.user._id)) {
     return res.status(403).json({ message: 'Only the event owner can edit this event.' });
   }
+  if (event.cancelled) {
+    return res.status(400).json({ message: 'A canceled event cannot be reopened or edited.' });
+  }
   if (clean(req.body.code) && clean(req.body.code) !== event.code) {
     return res.status(400).json({ message: 'Event code cannot be changed.' });
   }
@@ -408,6 +420,9 @@ function changePublication(published) {
     if (!event) return res.status(404).json({ message: 'Event not found.' });
     if (String(event.owner) !== String(req.user._id)) {
       return res.status(403).json({ message: 'Only the event owner can change publication.' });
+    }
+    if (event.cancelled) {
+      return res.status(400).json({ message: 'A canceled event cannot be reopened.' });
     }
     if (!(festival.clock < event.opensAt)) {
       return res.status(400).json({ message: 'Publication can only be changed before registration opens.' });
@@ -703,6 +718,353 @@ app.post('/api/organizer/entries/:id/withdraw', requireAuth, requireRole('organi
   });
   res.json({ entry: participation.serializeEntry(entry), repeated });
 }));
+
+// ---------- Final task: program, payments, attendance, results ----------
+
+const organizerOnly = [requireAuth, requireRole('organizer')];
+const adminOnly = [requireAuth, requireRole('admin')];
+const judgeOnly = [requireAuth, requireRole('judge')];
+
+// Identical requests retried after a lost response leave one recorded
+// outcome when the client sends an Idempotency-Key header or a
+// clientRequestId in the body.
+function finalMutation(handler) {
+  return lockedRoute(async (req, res) => {
+    const festival = await requireConfiguredFestival();
+    const key = clean(req.headers['idempotency-key']) || clean(req.body.clientRequestId);
+    let fingerprint = '';
+    if (key) {
+      const body = { ...req.body };
+      delete body.clientRequestId;
+      fingerprint = JSON.stringify({ route: req.path, params: req.params, body });
+      const existing = await Operation.findOne({ key });
+      if (existing) {
+        if (existing.fingerprint !== fingerprint ||
+            String(existing.actor) !== String(req.user._id)) {
+          return res.status(409).json({
+            message: 'That request ID was already used for a different operation.',
+          });
+        }
+        return res.status(existing.statusCode).json(existing.response);
+      }
+    }
+    try {
+      const result = await handler(req, festival);
+      const statusCode = result && result.__status ? result.__status : 200;
+      const body = result && result.__status ? result.body : result;
+      if (key) {
+        await Operation.create({
+          key, actor: req.user._id, route: req.path, fingerprint,
+          statusCode, response: body, createdAt: festival.clock,
+        });
+      }
+      res.status(statusCode).json(body);
+    } catch (error) {
+      if (error.conflicts) {
+        return res.status(error.status || 409).json({
+          message: error.message, conflicts: error.conflicts,
+          current: error.current || null,
+        });
+      }
+      if (error.current) {
+        return res.status(error.status || 409).json({
+          message: error.message, current: error.current,
+        });
+      }
+      throw error;
+    }
+  });
+}
+
+app.get('/api/program', optionalAuth, route(async (req, res) => {
+  const festival = await requireConfiguredFestival();
+  res.json({
+    festival,
+    ...(await finalTask.program({
+      festival, viewer: req.viewer,
+      day: req.query.day, venueCode: req.query.venue,
+    })),
+  });
+}));
+
+app.get('/api/venues', route(async (req, res) => {
+  res.json({ venues: await finalTask.listVenues() });
+}));
+
+app.post('/api/admin/venues', ...adminOnly, finalMutation(async (req, festival) => ({
+  venue: await finalTask.saveVenue({ festival, user: req.user, ...req.body }),
+})));
+
+app.get('/api/organizer/events/:code/allocation', ...organizerOnly, route(async (req, res) => {
+  const festival = await requireConfiguredFestival();
+  const event = await participation.requireFestivalEvent(req.params.code);
+  if (String(event.owner) !== String(req.user._id)) {
+    return res.status(403).json({ message: 'Only the event owner can see this allocation.' });
+  }
+  res.json({
+    festival, eventCode: event.code,
+    schedule: finalTask.serializeSchedule(event),
+    venues: await finalTask.listVenues(),
+    days: finalTask.festivalDays(festival),
+    judges: await finalTask.eventJudges(event),
+    judgeCandidates: await finalTask.judgeCandidates(),
+    attendanceState: event.attendanceState,
+  });
+}));
+
+app.post('/api/organizer/events/:code/allocation', ...organizerOnly, finalMutation(async (req, festival) => {
+  const event = await finalTask.allocateEvent({
+    festival, user: req.user, code: req.params.code, ...req.body,
+  });
+  await event.populate('owner', 'name');
+  const stats = await participation.statsForEvents([event], null);
+  return { event: serializeEvent(event, festival, stats.get(String(event._id))) };
+}));
+
+app.get('/api/my/schedule', ...participantOnly, route(async (req, res) => {
+  const festival = await requireConfiguredFestival();
+  res.json({ festival, ...(await finalTask.mySchedule({ festival, user: req.user })) });
+}));
+
+app.get('/api/my/statements', ...participantOnly, route(async (req, res) => {
+  const festival = await requireConfiguredFestival();
+  res.json({ festival, statements: await finalTask.myStatements({ user: req.user }) });
+}));
+
+app.post('/api/my/entries/:id/payments', ...participantOnly, finalMutation(async (req, festival) => {
+  const { entry, payment } = await finalTask.submitPayment({
+    festival, user: req.user, entryId: req.params.id,
+    reference: req.body.reference, amount: req.body.amount,
+  });
+  return {
+    __status: 201,
+    body: {
+      payment: {
+        id: payment._id, reference: payment.reference,
+        amount: payment.amount, status: payment.status,
+      },
+      statement: await finalTask.statementFor(entry),
+    },
+  };
+}));
+
+app.get('/api/admin/payments', ...adminOnly, route(async (req, res) => {
+  const festival = await requireConfiguredFestival();
+  res.json({ festival, ...(await finalTask.adminPayments({ festival })) });
+}));
+
+app.post('/api/admin/payments/:id/verify', ...adminOnly, finalMutation(async (req, festival) => {
+  const { payment, entry, repeated } = await finalTask.decidePayment({
+    festival, user: req.user, paymentId: req.params.id, verify: true,
+  });
+  return {
+    payment: { id: payment._id, reference: payment.reference, status: payment.status },
+    repeated, statement: await finalTask.statementFor(entry),
+  };
+}));
+
+app.post('/api/admin/payments/:id/reject', ...adminOnly, finalMutation(async (req, festival) => {
+  const { payment, entry, repeated } = await finalTask.decidePayment({
+    festival, user: req.user, paymentId: req.params.id, verify: false,
+    reason: req.body.reason,
+  });
+  return {
+    payment: {
+      id: payment._id, reference: payment.reference, status: payment.status,
+      rejectionReason: payment.rejectionReason,
+    },
+    repeated, statement: await finalTask.statementFor(entry),
+  };
+}));
+
+app.post('/api/admin/entries/:id/refunds', ...adminOnly, finalMutation(async (req, festival) => {
+  const { refund, entry, repeated } = await finalTask.payRefund({
+    festival, user: req.user, entryId: req.params.id,
+    transactionId: req.body.transactionId, amount: req.body.amount,
+  });
+  return {
+    refund: {
+      id: refund._id, transactionId: refund.transactionId, amount: refund.amount,
+    },
+    repeated, statement: await finalTask.statementFor(entry),
+  };
+}));
+
+app.get('/api/admin/entry-history', ...adminOnly, route(async (req, res) => {
+  res.json({
+    statement: await finalTask.adminEntryHistory({
+      entryId: req.query.entryId, reference: req.query.reference,
+    }),
+  });
+}));
+
+app.get('/api/admin/reports', ...adminOnly, route(async (req, res) => {
+  const festival = await requireConfiguredFestival();
+  res.json({
+    festival,
+    report: await finalTask.adminReports({
+      organizerId: req.query.organizer, eventCode: req.query.event,
+    }),
+  });
+}));
+
+app.post('/api/admin/events/:code/cancel', ...adminOnly, finalMutation(async (req, festival) => {
+  const { event, repeated } = await finalTask.cancelEvent({
+    festival, user: req.user, code: req.params.code, reason: req.body.reason,
+  });
+  await event.populate('owner', 'name');
+  const stats = await participation.statsForEvents([event], null);
+  return {
+    repeated,
+    event: serializeEvent(event, festival, stats.get(String(event._id))),
+  };
+}));
+
+app.get('/api/admin/audit', ...adminOnly, route(async (req, res) => {
+  const festival = await requireConfiguredFestival();
+  res.json({
+    festival,
+    audit: await finalTask.adminAudit({
+      eventCode: req.query.event, action: req.query.action,
+    }),
+  });
+}));
+
+app.post('/api/organizer/events/:code/attendance/open', ...organizerOnly, finalMutation(async (req, festival) => {
+  const { event, repeated } = await finalTask.openAttendance({
+    festival, user: req.user, code: req.params.code,
+  });
+  return {
+    repeated, attendanceState: event.attendanceState,
+    sheet: await finalTask.attendanceSheet({ user: req.user, code: req.params.code }),
+  };
+}));
+
+app.get('/api/organizer/events/:code/attendance', ...organizerOnly, route(async (req, res) => {
+  const festival = await requireConfiguredFestival();
+  res.json({
+    festival,
+    sheet: await finalTask.attendanceSheet({ user: req.user, code: req.params.code }),
+  });
+}));
+
+app.post('/api/organizer/events/:code/attendance/mark', ...organizerOnly, finalMutation(async (req, festival) => {
+  await finalTask.markAttendance({
+    festival, user: req.user, code: req.params.code,
+    recordId: req.body.recordId, decision: req.body.decision,
+  });
+  return {
+    sheet: await finalTask.attendanceSheet({ user: req.user, code: req.params.code }),
+  };
+}));
+
+app.post('/api/organizer/events/:code/attendance/finalize', ...organizerOnly, finalMutation(async (req, festival) => {
+  const { event, repeated } = await finalTask.finalizeAttendance({
+    festival, user: req.user, code: req.params.code,
+  });
+  return {
+    repeated, attendanceState: event.attendanceState,
+    sheet: await finalTask.attendanceSheet({ user: req.user, code: req.params.code }),
+  };
+}));
+
+app.post('/api/organizer/events/:code/judges', ...organizerOnly, finalMutation(async (req, festival) => {
+  const judges = await finalTask.assignJudges({
+    festival, user: req.user, code: req.params.code, judgeIds: req.body.judgeIds,
+  });
+  return {
+    judges: judges.map((judge) => ({ id: judge._id, name: judge.name, email: judge.email })),
+  };
+}));
+
+app.get('/api/judge/competitions', ...judgeOnly, route(async (req, res) => {
+  const festival = await requireConfiguredFestival();
+  res.json({
+    festival,
+    competitions: await finalTask.judgeDashboard({ festival, user: req.user }),
+  });
+}));
+
+app.post('/api/judge/events/:code/evaluations', ...judgeOnly, finalMutation(async (req, festival) => {
+  const evaluation = await finalTask.saveEvaluation({
+    festival, user: req.user, code: req.params.code,
+    entryId: req.body.entryId, scores: req.body, submit: Boolean(req.body.submit),
+  });
+  return {
+    evaluation: {
+      id: evaluation._id, kind: evaluation.kind, version: evaluation.version,
+      design: evaluation.design, execution: evaluation.execution,
+      impact: evaluation.impact, savedAt: evaluation.savedAt,
+    },
+    competitions: await finalTask.judgeDashboard({ festival, user: req.user }),
+  };
+}));
+
+app.post('/api/organizer/events/:code/results/publish', ...organizerOnly, finalMutation(async (req, festival) => {
+  const publication = await finalTask.publishResults({
+    festival, user: req.user, code: req.params.code,
+  });
+  return {
+    version: publication.version, publishedAt: publication.publishedAt,
+    results: await finalTask.resultsFor({
+      festival, user: req.user, code: req.params.code,
+    }),
+  };
+}));
+
+app.get('/api/events/:code/results', optionalAuth, route(async (req, res) => {
+  const festival = await requireConfiguredFestival();
+  res.json({
+    festival,
+    results: await finalTask.resultsFor({
+      festival, user: req.viewer, code: req.params.code,
+      version: req.query.version,
+    }),
+  });
+}));
+
+app.post('/api/events/:code/appeals', ...participantOnly, finalMutation(async (req, festival) => {
+  const { appeal } = await finalTask.submitAppeal({
+    festival, user: req.user, code: req.params.code,
+    criterion: req.body.criterion, grounds: req.body.grounds,
+  });
+  return {
+    __status: 201,
+    body: {
+      appeal: {
+        id: appeal._id, criterion: appeal.criterion, status: appeal.status,
+        baseVersion: appeal.baseVersion, submittedAt: appeal.submittedAt,
+      },
+      results: await finalTask.resultsFor({
+        festival, user: req.user, code: req.params.code,
+      }),
+    },
+  };
+}));
+
+app.get('/api/admin/appeals', ...adminOnly, route(async (req, res) => {
+  const festival = await requireConfiguredFestival();
+  res.json({ festival, appeals: await finalTask.adminAppeals() });
+}));
+
+app.post('/api/admin/appeals/:id/rule', ...adminOnly, finalMutation(async (req, festival) => {
+  const { appeal, repeated, publication } = await finalTask.ruleAppeal({
+    festival, user: req.user, appealId: req.params.id,
+    accept: Boolean(req.body.accept), reason: req.body.reason,
+    certifiedScore: req.body.certifiedScore,
+    reviewedVersion: req.body.reviewedVersion,
+  });
+  return {
+    repeated,
+    appeal: {
+      id: appeal._id, status: appeal.status,
+      certifiedScore: appeal.certifiedScore, rulingReason: appeal.rulingReason,
+    },
+    publicationVersion: publication ? publication.version : null,
+    appeals: await finalTask.adminAppeals(),
+  };
+}));
+
 
 const PORT = process.env.PORT || 5000;
 

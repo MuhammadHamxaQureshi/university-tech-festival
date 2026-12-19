@@ -1,5 +1,9 @@
 import { useEffect, useMemo, useState } from 'react';
 import './App.css';
+import {
+  ProgramView, ResultsView, MySchedulePaymentsView, JudgeView,
+  OrganizerFinalView, AdminFinalView,
+} from './FinalViews.jsx';
 
 async function api(path, options = {}) {
   const token = localStorage.getItem('token');
@@ -1878,6 +1882,7 @@ export default function App() {
   if (data.user.role === 'participant') go('/participant-dashboard');
   else if (data.user.role === 'organizer') go('/organizer-dashboard');
   else if (data.user.role === 'admin') go('/admin-dashboard');
+  else if (data.user.role === 'judge') go('/judge-dashboard');
   else go('/my-profile');
 }
 
@@ -1890,6 +1895,8 @@ export default function App() {
         <nav>
           <button className={route === '/home' ? 'nav-active' : ''} onClick={() => go('/home')}>Home</button>
           <button className={route.startsWith('/events') ? 'nav-active' : ''} onClick={() => go('/events')}>Events</button>
+          <button className={route === '/program' ? 'nav-active' : ''} onClick={() => go('/program')}>Program</button>
+          <button className={route.startsWith('/results') ? 'nav-active' : ''} onClick={() => go('/results')}>Results</button>
           {!user && <button onClick={() => go('/register')}>Register</button>}
           {!user && <button onClick={() => go('/sign-in')}>Sign In</button>}
           {user?.role === 'participant' && (
@@ -1897,6 +1904,7 @@ export default function App() {
               <button onClick={() => go('/participant-dashboard')}>Participant Dashboard</button>
               <button onClick={() => go('/my-entries')}>My Entries</button>
               <button onClick={() => go('/my-teams')}>My Teams</button>
+              <button onClick={() => go('/my-schedule-payments')}>Schedule & Payments</button>
               <button onClick={() => go('/invitations')}>Invitations</button>
               <button onClick={() => go('/notices')}>
                 Notices{unreadNotices > 0 ? ' (' + unreadNotices + ')' : ''}
@@ -1907,13 +1915,18 @@ export default function App() {
             <>
               <button onClick={() => go('/organizer-dashboard')}>Organizer Dashboard</button>
               <button onClick={() => go('/manage-events')}>Manage Events</button>
+              <button onClick={() => go('/organizer-final')}>Schedule & Attendance</button>
             </>
           )}
           {user?.role === 'admin' && (
             <>
               <button onClick={() => go('/admin-dashboard')}>Admin Dashboard</button>
               <button onClick={() => go('/users')}>Users</button>
+              <button onClick={() => go('/admin-final')}>Venues & Payments</button>
             </>
+          )}
+          {user?.role === 'judge' && (
+            <button onClick={() => go('/judge-dashboard')}>Judge Dashboard</button>
           )}
           {user && <button onClick={() => go('/my-profile')}>My Profile</button>}
           {user && <button onClick={signOut}>Sign Out</button>}
@@ -1924,6 +1937,26 @@ export default function App() {
         {message && <p className="message">{message}</p>}
         {loading ? (
   <p>Loading...</p>
+) : route === '/program' ? (
+  <ProgramView />
+) : route === '/results' || route.startsWith('/results/') ? (
+  <ResultsView code={route.split('/')[2] || ''} events={events} />
+) : route === '/my-schedule-payments' ? (
+  user?.role === 'participant'
+    ? <MySchedulePaymentsView user={user} />
+    : <NoAccessView title="Schedule & Payments" />
+) : route === '/judge-dashboard' ? (
+  user?.role === 'judge'
+    ? <JudgeView />
+    : <NoAccessView title="Judge Dashboard" />
+) : route === '/organizer-final' ? (
+  user?.role === 'organizer'
+    ? <OrganizerFinalView events={events} refreshPublic={loadPublic} />
+    : <NoAccessView title="Schedule & Attendance" />
+) : route === '/admin-final' ? (
+  user?.role === 'admin'
+    ? <AdminFinalView events={events} refreshPublic={loadPublic} />
+    : <NoAccessView title="Venues & Payments" />
 ) : route === '/events' ? (
   <EventsView events={events} />
 ) : route.startsWith('/events/') ? (
